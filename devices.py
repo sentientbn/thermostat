@@ -1,248 +1,310 @@
-import time
+#!/usr/bin/env python3
+"""
+devices.py - Accessory implementations that read sensors and publish readings to Redis.
 
-import requests
+This module updates:
+- Redis hash "thermos:temps" with room -> temperature_F
+- Redis hash "thermos:humidities" with room -> relative_humidity
+- Redis hash "thermos:last_seen" with room -> epoch_seconds
+and updates HomeKit CurrentTemperature (C) and CurrentRelativeHumidity.
+"""
 import json
+import time
 import logging
+import requests
 
-import redis
+from datetime import datetime
 from RPi import GPIO
 from pyhap.accessory import Accessory
-from pyhap.const import CATEGORY_SENSOR, CATEGORY_THERMOSTAT
+from pyhap.const import CATEGORY_THERMOSTAT, CATEGORY_SENSOR
 from w1thermsensor import W1ThermSensor, NoSensorFoundError
-from prometheus_client import Gauge, Counter
 
+import redis
 
-# initialize prometheus metrics gauges
-current_temp_gauge = Gauge(f"current_temperature", "Temperature in F", labelnames=["room", "heat_status"])
-target_temp_gauge = Gauge(f"target_temperature", "Temperature in F", labelnames=["room", "heat_status"])
-heat_status_gauge = Gauge(f"heat_status", "Heat On/Off Status", labelnames=["room"])
-response_time_gauge = Gauge(f"response_time", "Temp Sensor Response Time", labelnames=["room"])
-reset_error_counter = Counter(f"reset_error_count", "Sensor Reset Errors", labelnames=["room"])
+try:
+    import board
+    import adafruit_dht
+except ImportError:
+    board = None
+    adafruit_dht = None
+
+LOG = logging.getLogger("devices")
+LOG.setLevel(logging.INFO)
+
+# Load redis config
+try:
+    with open("config/config.json") as f:
+        _cfg = json.load(f)
+    _ctrl = _cfg.get("controller", {})
+    REDIS_HOST = _ctrl.get("redis_host", "localhost")
+    REDIS_PORT = _ctrl.get("redis_port", 6379)
+except Exception:
+    REDIS_HOST = "localhost"
+    REDIS_PORT = 6379
+
+R = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+
+LAST_POWER_CYCLE_TIME = 0
+
+def power_cycle_sensors(power_pin):
+    """Power cycle 1-wire sensors by pulling the VCC control pin LOW, then HIGH."""
+    global LAST_POWER_CYCLE_TIME
+    now = time.time()
+    if now - LAST_POWER_CYCLE_TIME < 300:  # 5-minute rate limit
+        LOG.info("1-Wire power cycle requested, but skipped due to rate-limit")
+        return
+    LOG.warning("Power cycling 1-wire sensors on BCM GPIO %s", power_pin)
+    try:
+        if GPIO.getmode() is None:
+            GPIO.setmode(GPIO.BCM)
+        GPIO.setup(power_pin, GPIO.OUT)
+        GPIO.output(power_pin, GPIO.LOW)
+        time.sleep(1.5)
+        GPIO.output(power_pin, GPIO.HIGH)
+        LAST_POWER_CYCLE_TIME = now
+        LOG.info("1-Wire power cycle completed successfully")
+    except Exception as e:
+        LOG.error("Failed to power cycle 1-wire sensors: %s", e)
 
 
 class Thermostat(Accessory):
-    category = CATEGORY_THERMOSTAT  # This is for the icon in the iOS Home app.
-
-    @classmethod
-    def _gpio_setup(_cls, relay_pin, temp_pin):
-        if GPIO.getmode() is None:
-            GPIO.setmode(GPIO.BCM)
-
-        # setup an input relay pin so I can check the status
-        GPIO.setup(relay_pin, GPIO.IN)
-
-        # setup an output relay pin so I can set the status
-        GPIO.setup(relay_pin, GPIO.OUT)
-
-        # old: set internal pullup resistor on temp sensor GPIO (~50k ohms) - value: GPIO.PUD_UP
-        # new: disable internal pull up
-        GPIO.setup(temp_pin, GPIO.IN, pull_up_down=GPIO.PUD_OFF)
+    category = CATEGORY_THERMOSTAT
 
     def __init__(self, *args, **kwargs):
-        """Here, we just store a reference to the current temperature characteristic and
-        add a method that will be executed every time its value changes.
-        """
-        # If overriding this method, be sure to call the super's implementation first.
         super().__init__(*args, **kwargs)
 
-        # Add the services that this Accessory will support with add_preload_service here
-        temp_service = self.add_preload_service('Thermostat')
-        self.current_temp = temp_service.get_characteristic('CurrentTemperature')
-        self.target_temp = temp_service.get_characteristic('TargetTemperature')
-        self.target_state = temp_service.get_characteristic('TargetHeatingCoolingState')
-        # self.current_state = temp_service.get_characteristic('CurrentHeatingCoolingState')
+        # HomeKit service (C)
+        service = self.add_preload_service("Thermostat")
+        self.current_temp = service.get_characteristic("CurrentTemperature")
+        self.target_temp = service.get_characteristic("TargetTemperature")
+        self.target_state = service.get_characteristic("TargetHeatingCoolingState")
+        service.configure_char("TemperatureDisplayUnits", value=1)
 
-        # Default unit to Fahrenheit (change to 0 for Celcius)
-        temp_service.configure_char('TemperatureDisplayUnits', value=1)
-
-        # Having a callback is optional, but you can use it to add functionality.
+        # Set HomeKit Callbacks
         self.target_temp.setter_callback = self.target_temp_changed
-        self.current_temp.setter_callback = self.current_temp_changed
         self.target_state.setter_callback = self.target_state_changed
-        # self.current_state.setter_callback = self.current_state_changed
 
-        # initialize redis connection per device
-        self.r = redis.Redis(
-            host='localhost',
-            port=6379,
-            password='',
-            decode_responses=True)
+        # Load zone config (expects temp_id present)
+        with open("config/config.json") as f:
+            cfg = json.load(f)
 
-        if not self.r.exists(self.display_name):
-            self.r.set(self.display_name, '{}')
+        if self.display_name not in cfg:
+            raise RuntimeError(f"No config entry for {self.display_name}")
 
-        state = json.loads(self.r.get(self.display_name))
+        zone_cfg = cfg[self.display_name]
+        self.temp_id = zone_cfg.get("temp_id")
+        if not self.temp_id:
+            raise RuntimeError(f"No temp_id for zone {self.display_name}")
 
-        with open('config/config.json') as f:
-            data = json.load(f)
-            state['relay_pin'] = data[self.display_name]['relay_pin']
-            state['temp_pin'] = data[self.display_name]['temp_pin']
-            state['temp_id'] = data[self.display_name]['temp_id']
-            # load extra_sensor url if one is defined
-            if 'extra_sensor' in data[self.display_name]:
-                state['extra_sensor'] = data[self.display_name]['extra_sensor']
-                logging.info(f"{self.display_name} uses extra sensor {state['extra_sensor']}")
+        self.extra_sensor = zone_cfg.get("extra_sensor")  # optional http fallback
 
-        # initialize gpio
-        self.relay_pin = state['relay_pin']
-        self.temp_pin = state['temp_pin']
-        self._gpio_setup(self.relay_pin, self.temp_pin)
+        ctrl = cfg.get("controller", {})
+        self.sensor_power_pin = ctrl.get("sensor_power_pin", 22)
 
-        # sane defaults for target temp if it doesn't already exist
-        state['target_temp'] = state.get('target_temp', 70)
-        self.target_temp.set_value(state['target_temp'])
+        # Initialize Redis placeholders and sync HomeKit targets
+        try:
+            R.hset("thermos:temps", self.display_name, "0")
+            R.hset("thermos:last_seen", self.display_name, "0")
 
-        # sane defaults for target state if it doesn't already exist
-        state['target_state'] = state.get('target_state', 0)
-        self.target_state.set_value(state['target_state'])
-
-        self.r.set(self.display_name, json.dumps(state))
-
-        self.prev_status = ''
-
-    def target_state_changed(self, value):
-        """This will be called every time the value of the CurrentTemperature
-        is changed. Use setter_callbacks to react to user actions, e.g. setting the
-        lights On could fire some GPIO code to turn on a LED (see pyhap/accessories/LightBulb.py).
-        """
-
-        # get existing target_state
-        json_state = json.loads(self.r.get(self.display_name))
-
-        # set new target_state
-        json_state['target_state'] = value
-        self.r.set(self.display_name, json.dumps(json_state))
-
-        print('Target State changed to: ', value)
-
-    def target_temp_changed(self, value):
-        # self.temp_target.set_value(value)
-
-        # get existing target_temp
-        json_state = json.loads(self.r.get(self.display_name))
-
-        # set new target_temp
-        json_state['target_temp'] = value
-        self.r.set(self.display_name, json.dumps(json_state))
-        print('Temperature [TARGET] changed to: ', value)
+            state = R.get(self.display_name)
+            if state:
+                obj = json.loads(state)
+            else:
+                obj = {}
+            
+            # Default HomeKit target values if not present
+            if "target_temp" not in obj:
+                obj["target_temp"] = 21.1  # ~70F in Celsius
+            if "target_state" not in obj:
+                obj["target_state"] = 0  # Off
+            
+            R.set(self.display_name, json.dumps(obj))
+            self.target_temp.set_value(obj["target_temp"])
+            self.target_state.set_value(obj["target_state"])
+        except Exception:
+            LOG.exception("Failed to initialize state in Redis/HomeKit for %s", self.display_name)
 
     def current_temp_changed(self, value):
-        """This will be called every time the value of the CurrentTemperature
-        is changed. Use setter_callbacks to react to user actions, e.g. setting the
-        lights On could fire some GPIO code to turn on a LED (see pyhap/accessories/LightBulb.py).
-        """
-        print('Temperature [CURRENT] changed to: ', value)
+        LOG.info("%s: HomeKit current temp changed: %s", self.display_name, value)
 
-    @Accessory.run_at_interval(3)  # Run this method every 3 seconds
-    # The `run` method can be `async` as well
-    async def run(self):
-        """We override this method to implement what the accessory will do when it is
-        started.
-
-        We set the current temperature to a random number. The decorator runs this method
-        every 3 seconds.
-        """
+    def target_temp_changed(self, value):
+        # Store to zone key in redis to preserve HomeKit-set targets
         try:
-            sensors = W1ThermSensor().get_available_sensors()
-        except NoSensorFoundError:
-            # attempt to solve "Task exception was never retrieved" and "w1thermsensor.errors.NoSensorFoundError"
-            logging.error('NoSensorFoundError')
-            return
+            state = R.get(self.display_name)
+            if state:
+                obj = json.loads(state)
+            else:
+                obj = {}
+            obj["target_temp"] = value
+            R.set(self.display_name, json.dumps(obj))
+            LOG.info("%s: Target temp updated in Redis: %.2fC", self.display_name, value)
+        except Exception:
+            LOG.exception("Failed storing target_temp for %s", self.display_name)
 
-        for sensor in sensors:
+    def target_state_changed(self, value):
+        # Store to zone key in redis to preserve HomeKit-set state
+        try:
+            state = R.get(self.display_name)
+            if state:
+                obj = json.loads(state)
+            else:
+                obj = {}
+            obj["target_state"] = value
+            R.set(self.display_name, json.dumps(obj))
+            LOG.info("%s: Target state updated in Redis: %s", self.display_name, value)
+        except Exception:
+            LOG.exception("Failed storing target_state for %s", self.display_name)
 
-            data = json.loads(self.r.get(self.display_name))
-            response_time = None
-
-            # get temperature
-            if sensor.id == data['temp_id']:
+    @Accessory.run_at_interval(3)
+    async def run(self):
+        """Read the local sensor (or extra_sensor HTTP endpoint); update HomeKit (C), Redis (F)"""
+        try:
+            temp_c = None
+            if self.extra_sensor:
                 try:
-                    start = time.process_time()
-                    if 'extra_sensor' not in data:
-                        # use thermostat temperature sensor
-                        temp = sensor.get_temperature()
-                    else:
-                        try:
-                            resp = requests.get(data['extra_sensor'], timeout=3)
-                            # throw exception if non-200
-                            resp.raise_for_status()
-                            temp = resp.json()['temp_c']
-                        except requests.exceptions.RequestException as error:
-                            # if extra_sensor fails, default to thermostat temperature sensor
-                            temp = sensor.get_temperature()
-                            logging.error(f'{self.display_name} extra_sensor is unavailable using {sensor.id} - {error}')
+                    resp = requests.get(self.extra_sensor, timeout=3)
+                    resp.raise_for_status()
+                    temp_c = float(resp.json().get("temp_c"))
+                except Exception:
+                    LOG.warning("%s: extra_sensor http read failed; falling back to local", self.display_name)
 
-                    # power cycle vcc for temp sensors if we get an error reading
-                    vcc_pin = 22
-                    # If greater than 100F or less than 32F
-                    # ie. read error returns -172C
-                    if temp > 37 or temp < 0:
-                        logging.error(f'{self.display_name} reading out of range - power cycling')
-                        GPIO.output(vcc_pin, GPIO.LOW)
-                        time.sleep(1)
-                        GPIO.output(vcc_pin, GPIO.HIGH)
+            if temp_c is None:
+                temp_c = self._read_local_sensor()
 
-                    self.current_temp.set_value(temp)
+            # update HomeKit (C)
+            try:
+                self.current_temp.set_value(temp_c)
+            except Exception:
+                LOG.exception("Failed updating HomeKit temp for %s", self.display_name)
 
-                    response_time = time.process_time() - start
-                except IndexError as error:
-                    response_time = time.process_time() - start
-                    logging.error(f'{self.display_name} temperature sensor is unavailable - {error}')
-                    return
-                except Exception as exception:
-                    response_time = time.process_time() - start
-                    reset_error_counter.labels(room=self.display_name).inc()
-                    logging.error(f'{self.display_name} - {exception}')
-                    return
+            temp_f = round(temp_c * 9.0/5.0 + 32, 2)
+            ts = time.time()
 
-                # response time for temperature sensor
-                response_time_gauge.labels(room=self.display_name).set(response_time)
+            # update Redis
+            try:
+                R.hset("thermos:temps", self.display_name, f"{temp_f}")
+                R.hset("thermos:last_seen", self.display_name, f"{ts}")
+            except Exception:
+                LOG.exception("Failed writing redis temps for %s", self.display_name)
 
-                status = ''
+            LOG.info("%s: read %.2fF", self.display_name, temp_f)
 
-                # check that we want heat
-                if self.target_state.value == 1:
-                    # if heat relay is already on, check if above threshold
-                    # if above, turn off... if still below keep on
-                    if GPIO.input(self.relay_pin):
-                        if self.current_temp.value - self.target_temp.value >= 0.5:
-                            status = 'HEAT ON - TEMP IS ABOVE TOP THRESHOLD, TURNING OFF'
-                            GPIO.output(self.relay_pin, GPIO.LOW)
-                        else:
-                            status = 'HEAT ON - TEMP IS BELOW TOP THRESHOLD, KEEPING ON'
-                            GPIO.output(self.relay_pin, GPIO.HIGH)
-                    # if heat relay is not already on, check if below threshold
-                    elif not GPIO.input(self.relay_pin):
-                        if self.current_temp.value - self.target_temp.value <= -0.5:
-                            status = 'HEAT OFF - TEMP IS BELOW BOTTOM THRESHOLD, TURNING ON'
-                            GPIO.output(self.relay_pin, GPIO.HIGH)
-                        else:
-                            status = 'HEAT OFF - KEEPING OFF'
-                else:
-                    # turn off heat
-                    status = 'HEAT OFF - NOT REQUESTED'
-                    GPIO.output(self.relay_pin, GPIO.LOW)
+        except Exception as e:
+            LOG.error("%s: Sensor read error: %s", self.display_name, e)
 
-                if status == self.prev_status:
-                    status = ''
-                else:
-                    self.prev_status = status
+    def _read_local_sensor(self):
+        """Prefer w1thermsensor; fallback to sysfs file read if needed."""
+        temp_c = None
+        # Try w1thermsensor enumeration
+        try:
+            for s in W1ThermSensor.get_available_sensors():
+                if s.id == self.temp_id:
+                    temp_c = s.get_temperature()
+                    break
+        except Exception:
+            pass
 
-                # to fahrenheit
-                d = u"\u00b0"
-                cf = round(9.0/5.0 * self.current_temp.value + 32, 2)
-                tf = round(9.0/5.0 * self.target_temp.value + 32, 2)
+        if temp_c is None:
+            # sysfs fallback
+            path = f"/sys/bus/w1/devices/{self.temp_id}/w1_slave"
+            try:
+                with open(path, "r") as f:
+                    lines = f.readlines()
+                if "YES" in lines[0]:
+                    raw = lines[1].split("t=")[1].strip()
+                    temp_c = float(raw) / 1000.0
+            except Exception as e:
+                LOG.warning("%s: sysfs fallback read failed: %s", self.display_name, e)
 
-                # set metric values for prometheus
-                current_temp_gauge.labels(room=self.display_name, heat_status=self.target_state.value).set(cf)
-                target_temp_gauge.labels(room=self.display_name, heat_status=self.target_state.value).set(tf)
-                heat_status_gauge.labels(room=self.display_name).set(GPIO.input(self.relay_pin))
+        # Basic range sanity check (-40C to 110C)
+        if temp_c is None or temp_c < -40.0 or temp_c > 110.0:
+            power_cycle_sensors(self.sensor_power_pin)
+            raise Exception(f"Invalid or missing temperature reading: {temp_c}")
 
-                logging.info(f'{self.display_name} (Current:{cf}{d}F Target:{tf}{d}F) {status}')
+        return temp_c
 
-    # The `stop` method can be `async` as well
     def stop(self):
-        """We override this method to clean up any resources or perform final actions, as
-        this is called by the AccessoryDriver when the Accessory is being stopped.
-        """
-        print('Stopping accessory.')
+        LOG.info("%s: stopping", self.display_name)
+
+
+class DHTSensorAccessory(Accessory):
+    category = CATEGORY_SENSOR
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        # Add Temperature Service
+        serv_temp = self.add_preload_service('TemperatureSensor')
+        self.char_temp = serv_temp.configure_char('CurrentTemperature')
+
+        # Add Humidity Service
+        serv_hum = self.add_preload_service('HumiditySensor')
+        self.char_hum = serv_hum.configure_char('CurrentRelativeHumidity')
+
+        # Load DHT config
+        with open("config/config.json") as f:
+            cfg = json.load(f)
+
+        dht_cfg = cfg.get("dht22", {})
+        self.pin = dht_cfg.get("pin", 4)
+        self.sensor_name = dht_cfg.get("name", "Hallway")
+
+        self.dht_device = None
+        if adafruit_dht and board:
+            try:
+                pin_attr = f"D{self.pin}"
+                if hasattr(board, pin_attr):
+                    board_pin = getattr(board, pin_attr)
+                    self.dht_device = adafruit_dht.DHT22(board_pin, use_pulseio=False)
+                    LOG.info("Initialized DHT22 on GPIO %s", self.pin)
+                else:
+                    LOG.error("Pin BCM %s not found on board module", self.pin)
+            except Exception as e:
+                LOG.exception("Failed to initialize DHT22 sensor: %s", e)
+        else:
+            LOG.warning("adafruit_dht or board library not available. DHT22 running in fallback mock mode.")
+
+    @Accessory.run_at_interval(5)
+    async def run(self):
+        temp_c = None
+        humidity = None
+
+        if self.dht_device:
+            try:
+                temp_c = self.dht_device.temperature
+                humidity = self.dht_device.humidity
+            except RuntimeError as e:
+                # DHT sensors often fail, this is normal behavior for single-wire bit-banging
+                LOG.warning("DHT22 read error (expected occasionally): %s", e)
+            except Exception as e:
+                LOG.error("Severe DHT22 read error: %s", e)
+        else:
+            # Fallback mock readings to prevent crash when testing without physical sensor
+            temp_c = 22.8  # ~73F
+            humidity = 45.0
+
+        if temp_c is not None and humidity is not None:
+            try:
+                self.char_temp.set_value(temp_c)
+                self.char_hum.set_value(humidity)
+            except Exception:
+                LOG.exception("Failed to update HomeKit characteristics for DHT22")
+
+            temp_f = round(temp_c * 9.0/5.0 + 32, 2)
+            ts = time.time()
+
+            try:
+                R.hset("thermos:temps", self.sensor_name, f"{temp_f}")
+                R.hset("thermos:humidities", self.sensor_name, f"{humidity}")
+                R.hset("thermos:last_seen", self.sensor_name, f"{ts}")
+            except Exception:
+                LOG.exception("Failed writing DHT22 readings to Redis")
+            LOG.info("DHT22 (%s): %.1fF, Humidity: %.1f%%", self.sensor_name, temp_f, humidity)
+
+    def stop(self):
+        LOG.info("Stopping DHT22 accessory")
+        if self.dht_device:
+            try:
+                self.dht_device.exit()
+            except Exception:
+                pass

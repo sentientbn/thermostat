@@ -1,0 +1,44 @@
+{
+  "LivingRoom": {
+    "temp_id": "28-000000b4221c"
+  },
+  "Office": {
+    "temp_id": "28-000000ba1181"
+  },
+  "KaitlynBedroom": {
+    "temp_id": "28-000000ba56d6"
+  },
+  "MasterBedroom": {
+    "temp_id": "28-000000ba6db3"
+  },
+  "AddisonBedroom": {
+    "temp_id": "28-000000ba626e"
+  },
+  "dht22": {
+    "pin": 4,
+    "name": "Hallway",
+    "enabled": true
+  },
+  "controller": {
+    "stale_timeout_s": 600,
+    "decision_interval_s": 90,
+    "sensor_active_seconds": 180,
+    "heat_pump_compressor_pin": 26,
+    "heat_pump_reversing_valve_pin": 20,
+    "air_handler_fan_pin": 21,
+    "circulation_pump_pin": 16,
+    "sensor_power_pin": 22,
+    "cooling_control_sensor": "DHT22",
+    "cooling_control_zone": "LivingRoom",
+    "cooling_hysteresis_f": 1.0,
+    "dew_point_safety_margin_f": 3.0,
+    "pipe_temp_sensor_id": "28-000000ba626e",
+    "smtp_relay": "10.0.2.20",
+    "alert_from": "thermos@local",
+    "alert_to": ["jaclark3s@gmail.com"],
+    "default_target_f": 70,
+    "redis_host": "localhost",
+    "redis_port": 6379
+  },
+  "zones": ["LivingRoom", "Office", "KaitlynBedroom", "MasterBedroom", "AddisonBedroom"]
+}

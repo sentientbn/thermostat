@@ -1,11 +1,29 @@
-accessory.state
-config/config.json
+# HomeKit state
+config/accessory.state
+
+# Local environment configuration
+# Keep config/config.json tracked for private deployment
+# config/config.json
+
+# Backup files
+*.old
+*.old2
+config/config.old
+
+# Python
 pyvenv.cfg
 __pycache__/
+venv/
+*.pyc
+
+# IDEs
 .idea/
+.vscode/
 
-**/bin
-**/include
-**/lib
+# Local database and telemetry storage
+redis-data/
+prometheus/
+grafana-storage/
 
+# OS files
 .DS_Store

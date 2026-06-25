@@ -1,43 +1,49 @@
-version: '3'
+version: '3.8'
+
 services:
-  thermos:
-    container_name: thermos
-    image: ghcr.io/truncj/thermos:latest
+  thermos-app:
+    build: .
+    container_name: thermos-app
     restart: always
     privileged: true
+    network_mode: "host"
     volumes:
       - ./config:/app/config
+      - /sys:/sys
+    devices:
+      - /dev/gpiomem:/dev/gpiomem
     environment:
       - PYTHONUNBUFFERED=1
-      - DEBUG=1
-    network_mode: host
+
   redis:
-    container_name: redis
-    command: [ "redis-server", "--appendonly", "yes" ]
-    image: "redis:6.0.12-alpine"
+    image: redis:6-alpine
+    container_name: thermos-redis
     restart: always
+    command: [ "redis-server", "--appendonly", "yes" ]
+    ports:
+      - "6379:6379"
     volumes:
       - ./redis-data:/data
-    network_mode: host
-  grafana:
-    container_name: grafana
-    image: grafana/grafana
-    restart: always
-    volumes:
-      - ./grafana-storage:/var/lib/grafana
-    network_mode: host
+
   prometheus:
-    container_name: prometheus
-    image: prom/prometheus-linux-armv7
+    image: prom/prometheus:latest
+    container_name: thermos-prometheus
     restart: always
+    ports:
+      - "9090:9090"
     volumes:
       - ./prometheus-config/prometheus.yml:/etc/prometheus/prometheus.yml
       - ./prometheus:/prometheus
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus' 
-      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
-      - '--web.console.templates=/usr/share/prometheus/consoles'
-      - '--storage.tsdb.retention.time=30d'
-    network_mode: host
+    network_mode: "host"
 
+  grafana:
+    image: grafana/grafana:latest
+    container_name: thermos-grafana
+    restart: always
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-storage:/var/lib/grafana
+
+volumes:
+  grafana-storage:

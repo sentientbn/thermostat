@@ -1,15 +1,29 @@
-FROM python:3.7-slim as base
-RUN apt-get update && apt-get install -y gcc build-essential libssl-dev libffi-dev python-dev
-WORKDIR app
-RUN python -m venv ./venv
-ENV PATH="/app/venv/bin:$PATH"
+FROM python:3.9-slim AS base
+
+# This is the standard location for apt-installed Python packages on Debian/Ubuntu
+ENV PYTHONPATH="/usr/lib/python3/dist-packages:${PYTHONPATH}"
+
+# Install system dependencies (only if needed)
+RUN apt-get update && apt-get install -y \
+    gcc \
+    build-essential \
+    libffi-dev \
+    python3-dev \
+    python3-rpi.gpio \
+    libgpiod2 \
+    gpiod \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy requirements and install
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip && \
+    CFLAGS="-Wno-error=int-conversion" pip install --no-cache-dir -r requirements.txt
 
-FROM python:3.7-slim as app
-COPY --from=base /app/venv /app/venv
-WORKDIR app
+# Copy application
 COPY main.py devices.py ./
-ENV PATH="/app/venv/bin:$PATH"
-CMD [ "python", "-u", "main.py"]
 
+EXPOSE 8000
+
+CMD ["python", "-u", "main.py"]
